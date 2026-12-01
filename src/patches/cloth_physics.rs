@@ -10,10 +10,18 @@
 //!    and previous-tick world transform to `PrepareUpdate` so character velocity and frame deltas
 //!    are exact)
 //! 2. On intermediate render frames (>30 FPS), smoothly interpolates free particles between the
-//!    previous and current 30 Hz local-space poses, pins attached particles to the current
-//!    high-FPS animated skeleton, runs body-collider push-out against the current frame's bones,
-//!    and writes the interpolated cloth bones back to the skeleton before restoring the exact
-//!    30 Hz simulation state
+//!    previous and current 30 Hz local-space poses, moves attached particles with the current
+//!    high-FPS animated skeleton while keeping the offset the last 30 Hz step gave them (some
+//!    attached jiggle particles rest well away from their anim pose), runs collider push-out
+//!    against the current frame's bones (both the cloth's own colliders and, like vanilla, the
+//!    character's external collider set such as the hands), re-applies the animation bone
+//!    overrides (`0x7ab460`) against the live skeleton, and writes the interpolated cloth bones
+//!    back to the skeleton before restoring the exact 30 Hz simulation state
+//!
+//! The bone overrides matter for poses like hands-in-pockets: the animation pins the pocket flap
+//! bones to the body through override records, and vanilla re-applies them on every solver step.
+//! Skipping them on intermediate frames let those bones fall back to the raw animation pose there,
+//! so the flaps flickered between attached and loose
 //!
 //! Code patches (RVAs in the unpacked `Disrupt_b64.dll`): both solver call sites are redirected
 //! through a near trampoline (`mov rax, imm64; jmp rax` stubs) into the Rust hooks, which call the
@@ -53,6 +61,7 @@ const RVA_UPDATE_CAPSULE_COLLIDERS_FN: usize = 0x0072_28f0;
 const RVA_UPDATE_BOX_COLLIDERS_FN: usize = 0x0072_2970;
 const RVA_COMPUTE_ANIM_POSES_FN: usize = 0x007a_9a70;
 const RVA_SOLVE_COLLISIONS_FN: usize = 0x007a_89f0;
+const RVA_APPLY_BONE_OVERRIDES_FN: usize = 0x007a_b460;
 const RVA_POST_CLOTH_FN: usize = 0x0071_d2f0;
 const RVA_POST_CHAIN_FN: usize = 0x0071_da80;
 const RVA_POST_JIGGLE_FN: usize = 0x0071_a1d0;
@@ -71,6 +80,7 @@ const OFFSET_INST_RESET_FLAG: usize = 0x3f4;
 // Global clock & sim_ctx offsets
 const OFFSET_CLOCK_TIME_SCALE: usize = 0x70;
 const OFFSET_CTX_SIM_DT: usize = 0x130;
+const OFFSET_CTX_USE_EXT_COLLIDERS: usize = 0x150;
 
 // Stack-local cloth_obj offsets (inside StepCloth)
 const OFFSET_CLOTH_OBJ_TYPE: usize = 0x38;
@@ -99,6 +109,7 @@ type UpdateCollidersFn = unsafe extern "system" fn(*mut u8, *mut c_void, *mut c_
 type ComputeAnimPosesFn = unsafe extern "system" fn(*mut u8, *mut u8, *mut c_void);
 type SolveCollisionsFn = unsafe extern "system" fn(*mut u8, *mut u8, u32);
 type PostClothFn = unsafe extern "system" fn(*mut u8, *mut u8);
+type ApplyBoneOverridesFn = unsafe extern "system" fn(*mut u8, *mut u8, *mut c_void);
 type WriteBonesFn = unsafe extern "system" fn(*mut u8, *mut c_void);
 
 #[derive(Clone, Copy)]
@@ -116,6 +127,7 @@ struct InstState {
 struct PoseCache {
     prev_pos: Vec<[f32; 4]>,
     curr_pos: Vec<[f32; 4]>,
+    tick_anim_pos: Vec<[f32; 4]>,
     last_gen: u64,
 }
 
@@ -170,6 +182,24 @@ unsafe fn read_particle_positions(particles: *const u8, count: usize, out: &mut 
     }
 }
 
+unsafe fn read_anim_positions(anim_poses: *const u8, count: usize, out: &mut Vec<[f32; 4]>) {
+    out.clear();
+    if anim_poses.is_null() {
+        return;
+    }
+    out.reserve(count);
+
+    for i in 0..count {
+        let p = unsafe {
+            anim_poses
+                .add(i * ANIM_POSE_STRIDE + OFFSET_ANIM_POSE_POS)
+                .cast::<[f32; 4]>()
+        };
+
+        out.push(unsafe { ptr::read_unaligned(p) });
+    }
+}
+
 unsafe fn restore_particle_positions(particles: *mut u8, positions: &[[f32; 4]]) {
     for (i, &pos) in positions.iter().enumerate() {
         let p = unsafe { particles.add(i * PARTICLE_STRIDE).cast::<[f32; 4]>() };
@@ -183,8 +213,8 @@ unsafe fn write_interpolated_positions(
     anim_poses: *const u8,
     prev_pos: &[[f32; 4]],
     curr_pos: &[[f32; 4]],
+    tick_anim_pos: Option<&[[f32; 4]]>,
     alpha: f32,
-    pin_attached_to_anim: bool,
 ) {
     let one_minus = 1.0 - alpha;
 
@@ -193,8 +223,10 @@ unsafe fn write_interpolated_positions(
         let is_attached =
             unsafe { ptr::read(p.add(OFFSET_PARTICLE_IS_ATTACHED).cast::<u32>()) } != 0;
 
-        let pos = if is_attached {
-            if pin_attached_to_anim && !anim_poses.is_null() {
+        let pos = match tick_anim_pos {
+            Some(tick_anim)
+                if is_attached && !anim_poses.is_null() && tick_anim.len() == curr_pos.len() =>
+            {
                 let anim = unsafe {
                     ptr::read_unaligned(
                         anim_poses
@@ -202,24 +234,56 @@ unsafe fn write_interpolated_positions(
                             .cast::<[f32; 4]>(),
                     )
                 };
+                let curr = curr_pos[i];
+                let tick = tick_anim[i];
 
-                [anim[0], anim[1], anim[2], 1.0]
-            } else {
-                curr_pos[i]
+                [
+                    anim[0] + curr[0] - tick[0],
+                    anim[1] + curr[1] - tick[1],
+                    anim[2] + curr[2] - tick[2],
+                    1.0,
+                ]
             }
-        } else {
-            let a = prev_pos[i];
-            let b = curr_pos[i];
+            _ if is_attached => curr_pos[i],
+            _ => {
+                let a = prev_pos[i];
+                let b = curr_pos[i];
 
-            [
-                a[0] * one_minus + b[0] * alpha,
-                a[1] * one_minus + b[1] * alpha,
-                a[2] * one_minus + b[2] * alpha,
-                1.0,
-            ]
+                [
+                    a[0] * one_minus + b[0] * alpha,
+                    a[1] * one_minus + b[1] * alpha,
+                    a[2] * one_minus + b[2] * alpha,
+                    1.0,
+                ]
+            }
         };
 
         unsafe { ptr::write_unaligned(p.cast::<[f32; 4]>(), pos) };
+    }
+}
+
+unsafe fn solve_all_collisions(
+    base: *const u8,
+    cloth_obj: *mut u8,
+    sim_ctx: *const u8,
+    colliders: *mut c_void,
+    particles: *mut u8,
+    count: usize,
+) {
+    let solve_collisions: SolveCollisionsFn =
+        unsafe { transmute(base.add(RVA_SOLVE_COLLISIONS_FN)) };
+    let use_ext_colliders = unsafe { ptr::read(sim_ctx.add(OFFSET_CTX_USE_EXT_COLLIDERS)) } != 0;
+
+    unsafe {
+        solve_collisions(
+            cloth_obj.add(OFFSET_CLOTH_COLLIDERS_BASE),
+            particles,
+            count as u32,
+        );
+    }
+
+    if use_ext_colliders && !colliders.is_null() {
+        unsafe { solve_collisions(colliders.cast(), particles, count as u32) };
     }
 }
 
@@ -477,6 +541,16 @@ unsafe extern "system" fn hooked_step_cloth(
         let mut curr_pos = Vec::new();
         unsafe { read_particle_positions(particles, count, &mut curr_pos) };
 
+        let anim_poses = unsafe {
+            ptr::read(
+                cloth_obj
+                    .add(OFFSET_CLOTH_ANIM_POSES_PTR)
+                    .cast::<*const u8>(),
+            )
+        };
+        let mut tick_anim_pos = Vec::new();
+        unsafe { read_anim_positions(anim_poses, count, &mut tick_anim_pos) };
+
         let has_prev = prev_pos.len() == count;
         if !has_prev {
             prev_pos.clone_from(&curr_pos);
@@ -491,37 +565,24 @@ unsafe extern "system" fn hooked_step_cloth(
             let entry = map.entry(pose_key).or_default();
             entry.prev_pos.clone_from(&prev_pos);
             entry.curr_pos.clone_from(&curr_pos);
+            entry.tick_anim_pos.clone_from(&tick_anim_pos);
             entry.last_gen = frame_gen;
         }
 
         // When running >30 FPS, render at the continuous interpolated `alpha` on the tick frame
         // as well, then restore `curr_pos` so the next tick starts from exact 30 Hz state
         if has_prev && inst_state.alpha < 0.999 {
-            let anim_poses = unsafe {
-                ptr::read(
-                    cloth_obj
-                        .add(OFFSET_CLOTH_ANIM_POSES_PTR)
-                        .cast::<*const u8>(),
-                )
-            };
-
             unsafe {
                 write_interpolated_positions(
                     particles,
                     anim_poses,
                     &prev_pos,
                     &curr_pos,
+                    None,
                     inst_state.alpha,
-                    false,
                 );
 
-                let solve_collisions: SolveCollisionsFn =
-                    transmute(base.add(RVA_SOLVE_COLLISIONS_FN));
-                solve_collisions(
-                    cloth_obj.add(OFFSET_CLOTH_COLLIDERS_BASE),
-                    particles,
-                    count as u32,
-                );
+                solve_all_collisions(base, cloth_obj, sim_ctx, colliders, particles, count);
 
                 run_bone_writeback(base, cloth_obj, sim_ctx, bones);
                 restore_particle_positions(particles, &curr_pos);
@@ -529,20 +590,25 @@ unsafe extern "system" fn hooked_step_cloth(
         }
     } else {
         // Intermediate high-FPS render frame: interpolate free particles between the last two
-        // 30 Hz poses, pin attached particles to the live skeleton, push out of live body
-        // colliders, write bones, and restore exact 30 Hz particle positions
+        // 30 Hz poses, move attached particles with the live skeleton (keeping their 30 Hz
+        // offset), push out of live body and external (e.g. hand) colliders, re-apply animation
+        // bone overrides, write bones, and restore exact 30 Hz particle positions
         let cached = pose_caches().lock().ok().and_then(|mut map| {
             let cache = map.get_mut(&pose_key)?;
 
             if cache.prev_pos.len() == count && cache.curr_pos.len() == count {
                 cache.last_gen = frame_gen;
-                Some((cache.prev_pos.clone(), cache.curr_pos.clone()))
+                Some((
+                    cache.prev_pos.clone(),
+                    cache.curr_pos.clone(),
+                    cache.tick_anim_pos.clone(),
+                ))
             } else {
                 None
             }
         });
 
-        let Some((prev_pos, curr_pos)) = cached else {
+        let Some((prev_pos, curr_pos, tick_anim_pos)) = cached else {
             unsafe { orig_fn(cloth_obj, sim_ctx, bones, colliders, ext_colliders) };
             return;
         };
@@ -561,16 +627,15 @@ unsafe extern "system" fn hooked_step_cloth(
                 anim_poses,
                 &prev_pos,
                 &curr_pos,
+                Some(&tick_anim_pos),
                 inst_state.alpha,
-                true,
             );
 
-            let solve_collisions: SolveCollisionsFn = transmute(base.add(RVA_SOLVE_COLLISIONS_FN));
-            solve_collisions(
-                cloth_obj.add(OFFSET_CLOTH_COLLIDERS_BASE),
-                particles,
-                count as u32,
-            );
+            solve_all_collisions(base, cloth_obj, sim_ctx, colliders, particles, count);
+
+            let apply_overrides: ApplyBoneOverridesFn =
+                transmute(base.add(RVA_APPLY_BONE_OVERRIDES_FN));
+            apply_overrides(cloth_obj, sim_ctx, bones);
 
             run_bone_writeback(base, cloth_obj, sim_ctx, bones);
             restore_particle_positions(particles, &curr_pos);
