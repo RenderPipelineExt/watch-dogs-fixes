@@ -23,14 +23,17 @@
 //! Skipping them on intermediate frames let those bones fall back to the raw animation pose there,
 //! so the flaps flickered between attached and loose
 //!
-//! Code patches (RVAs in the unpacked `Disrupt_b64.dll`): both solver call sites are redirected
-//! through a near trampoline (`mov rax, imm64; jmp rax` stubs) into the Rust hooks, which call the
-//! original functions themselves
+//! Code patches (RVAs in the unpacked `Disrupt_b64.dll`, 2014 release / 2019 rebuild; the solver is
+//! byte-identical in both, only moved): both solver call sites are redirected through a near
+//! trampoline (`mov rax, imm64; jmp rax` stubs) into the Rust hooks, which call the original
+//! functions themselves
 //!
-//! | RVA        | Original                                           | Patched                     |
-//! |------------|----------------------------------------------------|-----------------------------|
-//! | `0x559a6b` | `e8 30 2f 1b 00` `call 0x70c9a0` (`PrepareUpdate`) | `call stub → hooked_prepare_update` |
-//! | `0x7ac18f` | `e8 fc f9 ff ff` `call 0x7abb90` (`StepCloth`)     | `call stub → hooked_step_cloth`     |
+//! | RVA 2014   | RVA 2019   | Original                                                     | Patched                             |
+//! |------------|------------|--------------------------------------------------------------|-------------------------------------|
+//! | `0x559a6b` | `0x607ebb` | `e8 30 2f 1b 00` / `e8 50 ab 10 00` `call PrepareUpdate` (`0x70c9a0` / `0x712a10`) | `call stub → hooked_prepare_update` |
+//! | `0x7ac18f` | `0x7e290f` | `e8 fc f9 ff ff` `call StepCloth` (`0x7abb90` / `0x7e2310`)  | `call stub → hooked_step_cloth`     |
+//!
+//! Every other address the hooks call into is listed per build in [`Addresses::for_build`]
 
 use std::{
     collections::HashMap,
@@ -39,34 +42,17 @@ use std::{
     ptr::{self, null_mut},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicPtr, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
 
-use crate::mem::{
-    TRAMPOLINE_STUB_SIZE, alloc_near_trampoline, finalize_trampoline, patch_call_rel32,
-    write_abs_jmp_stub,
+use crate::{
+    game_build::GameBuild,
+    mem::{
+        TRAMPOLINE_STUB_SIZE, alloc_near_trampoline, debug_log, finalize_trampoline,
+        patch_call_rel32, write_abs_jmp_stub,
+    },
 };
-
-// Disrupt_b64.dll RVAs (Watch Dogs 1 PC)
-const RVA_GLOBAL_CLOCK_PTR: usize = 0x03a3_b418;
-const RVA_CALL_PREPARE_UPDATE: usize = 0x0055_9a6b;
-const RVA_PREPARE_UPDATE_FN: usize = 0x0070_c9a0;
-const RVA_CALL_STEP_CLOTH: usize = 0x007a_c18f;
-const RVA_STEP_CLOTH_FN: usize = 0x007a_bb90;
-
-// Internal StepCloth sub-functions used on interpolation frames
-const RVA_UPDATE_SPHERE_COLLIDERS_FN: usize = 0x0072_2820;
-const RVA_UPDATE_CAPSULE_COLLIDERS_FN: usize = 0x0072_28f0;
-const RVA_UPDATE_BOX_COLLIDERS_FN: usize = 0x0072_2970;
-const RVA_COMPUTE_ANIM_POSES_FN: usize = 0x007a_9a70;
-const RVA_SOLVE_COLLISIONS_FN: usize = 0x007a_89f0;
-const RVA_APPLY_BONE_OVERRIDES_FN: usize = 0x007a_b460;
-const RVA_POST_CLOTH_FN: usize = 0x0071_d2f0;
-const RVA_POST_CHAIN_FN: usize = 0x0071_da80;
-const RVA_POST_JIGGLE_FN: usize = 0x0071_a1d0;
-const RVA_BLEND_ANIM_FN: usize = 0x007a_ae60;
-const RVA_WRITE_BONES_FN: usize = 0x007a_b8a0;
 
 // CSecondaryMotionInstance offsets
 const OFFSET_INST_SIM_CTX: usize = 0x140;
@@ -112,6 +98,33 @@ type PostClothFn = unsafe extern "system" fn(*mut u8, *mut u8);
 type ApplyBoneOverridesFn = unsafe extern "system" fn(*mut u8, *mut u8, *mut c_void);
 type WriteBonesFn = unsafe extern "system" fn(*mut u8, *mut c_void);
 
+struct Addresses {
+    global_clock_ptr: usize,
+    call_prepare_update: usize,
+    call_prepare_update_bytes: [u8; 5],
+    prepare_update_fn: usize,
+    call_step_cloth: usize,
+    call_step_cloth_bytes: [u8; 5],
+    step_cloth_fn: usize,
+    update_sphere_colliders_fn: usize,
+    update_capsule_colliders_fn: usize,
+    update_box_colliders_fn: usize,
+    compute_anim_poses_fn: usize,
+    solve_collisions_fn: usize,
+    apply_bone_overrides_fn: usize,
+    post_cloth_fn: usize,
+    post_chain_fn: usize,
+    post_jiggle_fn: usize,
+    blend_anim_fn: usize,
+    write_bones_fn: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Game {
+    base: usize,
+    addrs: &'static Addresses,
+}
+
 #[derive(Clone, Copy)]
 struct InstState {
     accum: f32,
@@ -131,12 +144,67 @@ struct PoseCache {
     last_gen: u64,
 }
 
-static DISRUPT_BASE: AtomicPtr<u8> = AtomicPtr::new(null_mut());
+static GAME: OnceLock<Game> = OnceLock::new();
+static LOGGED_PREPARE_UPDATE: AtomicBool = AtomicBool::new(false);
+static LOGGED_STEP_CLOTH: AtomicBool = AtomicBool::new(false);
 static ORIG_PREPARE_UPDATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_STEP_CLOTH: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static FRAME_GEN: AtomicU64 = AtomicU64::new(1);
 static INST_STATES: OnceLock<Mutex<HashMap<usize, InstState>>> = OnceLock::new();
 static POSE_CACHES: OnceLock<Mutex<HashMap<usize, PoseCache>>> = OnceLock::new();
+
+impl Addresses {
+    fn for_build(build: GameBuild) -> &'static Self {
+        match build {
+            GameBuild::Release2014 => &Self {
+                global_clock_ptr: 0x03a3_b418,
+                call_prepare_update: 0x0055_9a6b,
+                call_prepare_update_bytes: [0xe8, 0x30, 0x2f, 0x1b, 0x00],
+                prepare_update_fn: 0x0070_c9a0,
+                call_step_cloth: 0x007a_c18f,
+                call_step_cloth_bytes: [0xe8, 0xfc, 0xf9, 0xff, 0xff],
+                step_cloth_fn: 0x007a_bb90,
+                update_sphere_colliders_fn: 0x0072_2820,
+                update_capsule_colliders_fn: 0x0072_28f0,
+                update_box_colliders_fn: 0x0072_2970,
+                compute_anim_poses_fn: 0x007a_9a70,
+                solve_collisions_fn: 0x007a_89f0,
+                apply_bone_overrides_fn: 0x007a_b460,
+                post_cloth_fn: 0x0071_d2f0,
+                post_chain_fn: 0x0071_da80,
+                post_jiggle_fn: 0x0071_a1d0,
+                blend_anim_fn: 0x007a_ae60,
+                write_bones_fn: 0x007a_b8a0,
+            },
+            GameBuild::Rebuild2019 => &Self {
+                global_clock_ptr: 0x03b6_a590,
+                call_prepare_update: 0x0060_7ebb,
+                call_prepare_update_bytes: [0xe8, 0x50, 0xab, 0x10, 0x00],
+                prepare_update_fn: 0x0071_2a10,
+                call_step_cloth: 0x007e_290f,
+                call_step_cloth_bytes: [0xe8, 0xfc, 0xf9, 0xff, 0xff],
+                step_cloth_fn: 0x007e_2310,
+                update_sphere_colliders_fn: 0x0073_a560,
+                update_capsule_colliders_fn: 0x0073_a630,
+                update_box_colliders_fn: 0x0073_a6b0,
+                compute_anim_poses_fn: 0x007e_01f0,
+                solve_collisions_fn: 0x007d_f170,
+                apply_bone_overrides_fn: 0x007e_1be0,
+                post_cloth_fn: 0x0073_4020,
+                post_chain_fn: 0x0073_47b0,
+                post_jiggle_fn: 0x0072_f230,
+                blend_anim_fn: 0x007e_15e0,
+                write_bones_fn: 0x007e_2020,
+            },
+        }
+    }
+}
+
+impl Game {
+    fn at(self, rva: usize) -> *const u8 {
+        ptr::with_exposed_provenance(self.base + rva)
+    }
+}
 
 fn inst_states() -> &'static Mutex<HashMap<usize, InstState>> {
     INST_STATES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -146,8 +214,8 @@ fn pose_caches() -> &'static Mutex<HashMap<usize, PoseCache>> {
     POSE_CACHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-unsafe fn read_clock_time_scale(base: *const u8) -> f32 {
-    let clock = unsafe { ptr::read(base.add(RVA_GLOBAL_CLOCK_PTR).cast::<*const u8>()) };
+unsafe fn read_clock_time_scale(game: Game) -> f32 {
+    let clock = unsafe { ptr::read(game.at(game.addrs.global_clock_ptr).cast::<*const u8>()) };
     if clock.is_null() {
         return 1.0;
     }
@@ -263,7 +331,7 @@ unsafe fn write_interpolated_positions(
 }
 
 unsafe fn solve_all_collisions(
-    base: *const u8,
+    game: Game,
     cloth_obj: *mut u8,
     sim_ctx: *const u8,
     colliders: *mut c_void,
@@ -271,7 +339,7 @@ unsafe fn solve_all_collisions(
     count: usize,
 ) {
     let solve_collisions: SolveCollisionsFn =
-        unsafe { transmute(base.add(RVA_SOLVE_COLLISIONS_FN)) };
+        unsafe { transmute(game.at(game.addrs.solve_collisions_fn)) };
     let use_ext_colliders = unsafe { ptr::read(sim_ctx.add(OFFSET_CTX_USE_EXT_COLLIDERS)) } != 0;
 
     unsafe {
@@ -287,47 +355,42 @@ unsafe fn solve_all_collisions(
     }
 }
 
-unsafe fn run_bone_writeback(
-    base: *const u8,
-    cloth_obj: *mut u8,
-    sim_ctx: *mut u8,
-    bones: *mut c_void,
-) {
+unsafe fn run_bone_writeback(game: Game, cloth_obj: *mut u8, sim_ctx: *mut u8, bones: *mut c_void) {
     let obj_type = unsafe { ptr::read(cloth_obj.add(OFFSET_CLOTH_OBJ_TYPE).cast::<u32>()) };
     let post_rva = match obj_type {
-        0 => Some(RVA_POST_CLOTH_FN),
-        1 => Some(RVA_POST_CHAIN_FN),
-        2 => Some(RVA_POST_JIGGLE_FN),
+        0 => Some(game.addrs.post_cloth_fn),
+        1 => Some(game.addrs.post_chain_fn),
+        2 => Some(game.addrs.post_jiggle_fn),
         _ => None,
     };
 
     if let Some(rva) = post_rva {
-        let post_fn: PostClothFn = unsafe { transmute(base.add(rva)) };
+        let post_fn: PostClothFn = unsafe { transmute(game.at(rva)) };
         unsafe { post_fn(cloth_obj, sim_ctx) };
     }
 
-    let blend_fn: PostClothFn = unsafe { transmute(base.add(RVA_BLEND_ANIM_FN)) };
+    let blend_fn: PostClothFn = unsafe { transmute(game.at(game.addrs.blend_anim_fn)) };
     unsafe { blend_fn(cloth_obj, sim_ctx) };
 
-    let write_bones: WriteBonesFn = unsafe { transmute(base.add(RVA_WRITE_BONES_FN)) };
+    let write_bones: WriteBonesFn = unsafe { transmute(game.at(game.addrs.write_bones_fn)) };
     unsafe { write_bones(cloth_obj, bones) };
 }
 
 unsafe fn update_frame_colliders_and_anim(
-    base: *const u8,
+    game: Game,
     cloth_obj: *mut u8,
     sim_ctx: *mut u8,
     bones: *mut c_void,
     ext_colliders: *mut c_void,
 ) {
     let update_spheres: UpdateCollidersFn =
-        unsafe { transmute(base.add(RVA_UPDATE_SPHERE_COLLIDERS_FN)) };
+        unsafe { transmute(game.at(game.addrs.update_sphere_colliders_fn)) };
     let update_capsules: UpdateCollidersFn =
-        unsafe { transmute(base.add(RVA_UPDATE_CAPSULE_COLLIDERS_FN)) };
+        unsafe { transmute(game.at(game.addrs.update_capsule_colliders_fn)) };
     let update_boxes: UpdateCollidersFn =
-        unsafe { transmute(base.add(RVA_UPDATE_BOX_COLLIDERS_FN)) };
+        unsafe { transmute(game.at(game.addrs.update_box_colliders_fn)) };
     let compute_anim: ComputeAnimPosesFn =
-        unsafe { transmute(base.add(RVA_COMPUTE_ANIM_POSES_FN)) };
+        unsafe { transmute(game.at(game.addrs.compute_anim_poses_fn)) };
 
     unsafe {
         update_spheres(
@@ -367,10 +430,16 @@ unsafe extern "system" fn hooked_prepare_update(
 
     let orig_fn: PrepareUpdateFn = unsafe { transmute(orig) };
 
-    let base = DISRUPT_BASE.load(Ordering::Acquire);
-    if inst.is_null() || base.is_null() {
-        unsafe { orig_fn(inst, real_dt, blend_params, collider_comp) };
-        return;
+    let game = match (GAME.get(), inst.is_null()) {
+        (Some(&game), false) => game,
+        _ => {
+            unsafe { orig_fn(inst, real_dt, blend_params, collider_comp) };
+            return;
+        }
+    };
+
+    if !LOGGED_PREPARE_UPDATE.swap(true, Ordering::Relaxed) {
+        debug_log("Cloth PrepareUpdate hook active");
     }
 
     let frame_gen = FRAME_GEN.fetch_add(1, Ordering::Relaxed);
@@ -390,7 +459,7 @@ unsafe extern "system" fn hooked_prepare_update(
         return;
     }
 
-    let time_scale = unsafe { read_clock_time_scale(base) };
+    let time_scale = unsafe { read_clock_time_scale(game) };
     let step_dt = time_scale * DT_30HZ;
     let force_reset = unsafe { ptr::read(inst.add(OFFSET_INST_RESET_FLAG)) } != 0;
 
@@ -488,10 +557,16 @@ unsafe extern "system" fn hooked_step_cloth(
     }
     let orig_fn: StepClothFn = unsafe { transmute(orig) };
 
-    let base = DISRUPT_BASE.load(Ordering::Acquire);
-    if cloth_obj.is_null() || sim_ctx.is_null() || base.is_null() {
-        unsafe { orig_fn(cloth_obj, sim_ctx, bones, colliders, ext_colliders) };
-        return;
+    let game = match (GAME.get(), cloth_obj.is_null() || sim_ctx.is_null()) {
+        (Some(&game), false) => game,
+        _ => {
+            unsafe { orig_fn(cloth_obj, sim_ctx, bones, colliders, ext_colliders) };
+            return;
+        }
+    };
+
+    if !LOGGED_STEP_CLOTH.swap(true, Ordering::Relaxed) {
+        debug_log("Cloth StepCloth hook active");
     }
 
     // Paused frame: let original StepCloth handle early exit
@@ -582,9 +657,9 @@ unsafe extern "system" fn hooked_step_cloth(
                     inst_state.alpha,
                 );
 
-                solve_all_collisions(base, cloth_obj, sim_ctx, colliders, particles, count);
+                solve_all_collisions(game, cloth_obj, sim_ctx, colliders, particles, count);
 
-                run_bone_writeback(base, cloth_obj, sim_ctx, bones);
+                run_bone_writeback(game, cloth_obj, sim_ctx, bones);
                 restore_particle_positions(particles, &curr_pos);
             }
         }
@@ -614,7 +689,7 @@ unsafe extern "system" fn hooked_step_cloth(
         };
 
         unsafe {
-            update_frame_colliders_and_anim(base, cloth_obj, sim_ctx, bones, ext_colliders);
+            update_frame_colliders_and_anim(game, cloth_obj, sim_ctx, bones, ext_colliders);
 
             let anim_poses = ptr::read(
                 cloth_obj
@@ -631,13 +706,13 @@ unsafe extern "system" fn hooked_step_cloth(
                 inst_state.alpha,
             );
 
-            solve_all_collisions(base, cloth_obj, sim_ctx, colliders, particles, count);
+            solve_all_collisions(game, cloth_obj, sim_ctx, colliders, particles, count);
 
             let apply_overrides: ApplyBoneOverridesFn =
-                transmute(base.add(RVA_APPLY_BONE_OVERRIDES_FN));
+                transmute(game.at(game.addrs.apply_bone_overrides_fn));
             apply_overrides(cloth_obj, sim_ctx, bones);
 
-            run_bone_writeback(base, cloth_obj, sim_ctx, bones);
+            run_bone_writeback(game, cloth_obj, sim_ctx, bones);
             restore_particle_positions(particles, &curr_pos);
         }
     }
@@ -647,22 +722,29 @@ unsafe extern "system" fn hooked_step_cloth(
 /// Returns `(applied, total)`
 ///
 /// # Safety
-/// `base` must be the base address of the unpacked `Disrupt_b64.dll` module
-pub unsafe fn apply(base: *mut u8) -> (usize, usize) {
-    DISRUPT_BASE.store(base, Ordering::Release);
+/// `base` must be the base address of the unpacked `Disrupt_b64.dll` module matching `build`
+pub unsafe fn apply(base: *mut u8, build: GameBuild) -> (usize, usize) {
+    let addrs = Addresses::for_build(build);
 
-    let trampoline =
-        unsafe { alloc_near_trampoline(base, &[RVA_CALL_PREPARE_UPDATE, RVA_CALL_STEP_CLOTH], 2) };
+    let trampoline = unsafe {
+        alloc_near_trampoline(base, &[addrs.call_prepare_update, addrs.call_step_cloth], 2)
+    };
     if trampoline.is_null() {
+        debug_log("  could not allocate a trampoline page near Disrupt_b64.dll");
         return (0, TOTAL_PATCHES);
     }
 
     let stub_prepare = trampoline;
     let stub_step = unsafe { trampoline.add(TRAMPOLINE_STUB_SIZE) };
 
+    let _ = GAME.set(Game {
+        base: base.expose_provenance(),
+        addrs,
+    });
+
     unsafe {
-        ORIG_PREPARE_UPDATE.store(base.add(RVA_PREPARE_UPDATE_FN).cast(), Ordering::Release);
-        ORIG_STEP_CLOTH.store(base.add(RVA_STEP_CLOTH_FN).cast(), Ordering::Release);
+        ORIG_PREPARE_UPDATE.store(base.add(addrs.prepare_update_fn).cast(), Ordering::Release);
+        ORIG_STEP_CLOTH.store(base.add(addrs.step_cloth_fn).cast(), Ordering::Release);
 
         write_abs_jmp_stub(stub_prepare, hooked_prepare_update as *const c_void);
         write_abs_jmp_stub(stub_step, hooked_step_cloth as *const c_void);
@@ -671,21 +753,26 @@ pub unsafe fn apply(base: *mut u8) -> (usize, usize) {
 
     let mut applied = 0usize;
 
-    //   0x559a6b: call 0x70c9a0 (e8 30 2f 1b 00) -> call stub_prepare -> hooked_prepare_update
+    //   call PrepareUpdate (e8 <rel32>) -> call stub_prepare -> hooked_prepare_update
     applied += unsafe {
         patch_call_rel32(
-            base.add(RVA_CALL_PREPARE_UPDATE),
-            &[0xe8, 0x30, 0x2f, 0x1b, 0x00],
+            base.add(addrs.call_prepare_update),
+            &addrs.call_prepare_update_bytes,
             stub_prepare,
+            &format!(
+                "cloth PrepareUpdate call (RVA {:#x})",
+                addrs.call_prepare_update
+            ),
         )
     };
 
-    //   0x7ac18f: call 0x7abb90 (e8 fc f9 ff ff) -> call stub_step -> hooked_step_cloth
+    //   call StepCloth (e8 fc f9 ff ff) -> call stub_step -> hooked_step_cloth
     applied += unsafe {
         patch_call_rel32(
-            base.add(RVA_CALL_STEP_CLOTH),
-            &[0xe8, 0xfc, 0xf9, 0xff, 0xff],
+            base.add(addrs.call_step_cloth),
+            &addrs.call_step_cloth_bytes,
             stub_step,
+            &format!("cloth StepCloth call (RVA {:#x})", addrs.call_step_cloth),
         )
     };
 

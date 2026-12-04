@@ -4,18 +4,27 @@ pub mod cloth_physics;
 pub mod mouse_acceleration;
 pub mod skip_intro;
 
-use crate::{config::Config, mem::debug_log};
+use crate::{config::Config, game_build::GameBuild, mem::debug_log};
 
 /// Applies all enabled patches to the unpacked `Disrupt_b64.dll` module
 ///
 /// # Safety
 /// `base` must be the base address of the unpacked `Disrupt_b64.dll` module
 pub unsafe fn apply_all(base: *mut u8, cfg: Config) {
+    let build = match unsafe { GameBuild::detect(base) } {
+        Ok(build) => build,
+        Err(err) => {
+            debug_log(&format!("ERROR: {err}, no patches applied"));
+            return;
+        }
+    };
+    debug_log(&format!("Detected Disrupt_b64.dll {build} at {base:p}"));
+
     let mut applied_total = 0usize;
     let mut expected_total = 0usize;
 
     if cfg.skip_intro {
-        let (applied, total) = unsafe { skip_intro::apply(base) };
+        let (applied, total) = unsafe { skip_intro::apply(base, build) };
 
         applied_total += applied;
         expected_total += total;
@@ -26,7 +35,7 @@ pub unsafe fn apply_all(base: *mut u8, cfg: Config) {
     }
 
     if cfg.cloth_physics_fix {
-        let (applied, total) = unsafe { cloth_physics::apply(base) };
+        let (applied, total) = unsafe { cloth_physics::apply(base, build) };
 
         applied_total += applied;
         expected_total += total;
@@ -39,7 +48,7 @@ pub unsafe fn apply_all(base: *mut u8, cfg: Config) {
     }
 
     if cfg.mouse_acceleration_fix {
-        let (applied, total) = unsafe { mouse_acceleration::apply(base) };
+        let (applied, total) = unsafe { mouse_acceleration::apply(base, build) };
 
         applied_total += applied;
         expected_total += total;

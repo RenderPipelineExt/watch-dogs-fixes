@@ -80,20 +80,25 @@ fn parse_ini(contents: &str) -> Config {
     cfg
 }
 
-fn config_path(dll_module: HMODULE) -> Option<PathBuf> {
+/// Returns the full path of `module`, or of the main executable when `module` is `None`
+pub fn module_path(module: Option<HMODULE>) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
-    let len = unsafe { GetModuleFileNameW(Some(dll_module), &mut buf) } as usize;
+    let len = unsafe { GetModuleFileNameW(module, &mut buf) } as usize;
     if len == 0 || len >= buf.len() {
         return None;
     }
-    let dll_path = PathBuf::from(OsString::from_wide(&buf[..len]));
-    Some(dll_path.with_file_name(CONFIG_FILENAME))
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+/// Returns `file_name` placed in the directory containing `dll_module`
+pub fn sibling_path(dll_module: HMODULE, file_name: &str) -> Option<PathBuf> {
+    Some(module_path(Some(dll_module))?.with_file_name(file_name))
 }
 
 /// Loads `watch-dogs-fixes.ini` from the directory containing `dll_module`, creating it with
 /// defaults if missing
 pub fn load(dll_module: HMODULE) -> Config {
-    let Some(path) = config_path(dll_module) else {
+    let Some(path) = sibling_path(dll_module, CONFIG_FILENAME) else {
         debug_log("Could not resolve DLL path; using default config");
         return Config::default();
     };

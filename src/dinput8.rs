@@ -4,6 +4,7 @@
 
 use std::{
     ffi::c_void,
+    fmt,
     mem::transmute,
     ptr::null_mut,
     sync::atomic::{AtomicPtr, Ordering},
@@ -39,24 +40,41 @@ static REAL_DLL_GET_CLASS_OBJECT: AtomicPtr<c_void> = AtomicPtr::new(null_mut())
 static REAL_DLL_REGISTER_SERVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static REAL_DLL_UNREGISTER_SERVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
+#[derive(Debug)]
+pub enum LoadRealError {
+    NoSystemDirectory,
+    LoadFailed(windows::core::Error),
+    MissingDirectInput8Create,
+}
+
+impl fmt::Display for LoadRealError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSystemDirectory => f.write_str("could not resolve the system directory"),
+            Self::LoadFailed(err) => write!(f, "could not load the system dinput8.dll ({err})"),
+            Self::MissingDirectInput8Create => {
+                f.write_str("the system dinput8.dll has no DirectInput8Create export")
+            }
+        }
+    }
+}
+
 /// Loads `System32\dinput8.dll` and caches its exported function pointers
 ///
 /// # Safety
 /// Must be called during DLL initialization before forwarded exports are invoked
-pub unsafe fn load_real() {
+pub unsafe fn load_real() -> Result<(), LoadRealError> {
     let mut path = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(Some(&mut path[..244])) } as usize;
     if len == 0 {
-        return;
+        return Err(LoadRealError::NoSystemDirectory);
     }
 
     for (i, &b) in b"\\dinput8.dll\0".iter().enumerate() {
         path[len + i] = u16::from(b);
     }
 
-    let Ok(real) = (unsafe { LoadLibraryW(PCWSTR(path.as_ptr())) }) else {
-        return;
-    };
+    let real = unsafe { LoadLibraryW(PCWSTR(path.as_ptr())) }.map_err(LoadRealError::LoadFailed)?;
 
     let resolve = |name: PCSTR| -> *mut c_void {
         unsafe { GetProcAddress(real, name) }.map_or(null_mut(), |f| f as *const () as *mut c_void)
@@ -67,6 +85,11 @@ pub unsafe fn load_real() {
     REAL_DLL_GET_CLASS_OBJECT.store(resolve(s!("DllGetClassObject")), Ordering::Release);
     REAL_DLL_REGISTER_SERVER.store(resolve(s!("DllRegisterServer")), Ordering::Release);
     REAL_DLL_UNREGISTER_SERVER.store(resolve(s!("DllUnregisterServer")), Ordering::Release);
+
+    if REAL_DIRECT_INPUT8_CREATE.load(Ordering::Acquire).is_null() {
+        return Err(LoadRealError::MissingDirectInput8Create);
+    }
+    Ok(())
 }
 
 /// # Safety
